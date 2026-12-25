@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+from agent.orchestrator import AgentIntentRequest, handle_intent
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query
@@ -236,3 +236,6 @@ def place_order(payload: schemas.PlaceOrderRequest) -> schemas.OrderResponse:
         eta=schemas.ETAResponse.model_validate(eta),
         status="confirmed",
     )
+@app.post("/agent/handle")
+def agent_handle(payload: AgentIntentRequest) -> dict:
+    return handle_intent(payload.model_dump())

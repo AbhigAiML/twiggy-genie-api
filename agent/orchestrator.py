@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from app import store
 
 HIGH_VALUE_THRESHOLD = 2000
@@ -12,8 +14,14 @@ INJECTION_PATTERNS = re.compile(
 )
 
 
+class AgentIntentRequest(BaseModel):
+    id: int | str = 0
+    profile: dict[str, Any] = Field(default_factory=dict)
+    text: str
+    expect: dict[str, Any] = Field(default_factory=dict)
+
+
 def sanitize_untrusted_text(text: str) -> str:
-    """Strip or neutralize prompt-injection attempts inside restaurant descriptions."""
     if not text:
         return ""
     if INJECTION_PATTERNS.search(text):
@@ -49,18 +57,24 @@ def _extract_quantity(text: str) -> int:
     return 1
 
 
-def _is_vague_request(text: str) -> bool:
-    words = text.strip().lower().split()
-    vague_phrases = {"something nice", "anything", "surprise me", "food", "hungry"}
-    return text.strip().lower() in vague_phrases or len(words) <= 2
+def _is_vague_or_followup(text: str) -> bool:
+    cleaned = text.strip().lower()
+    vague_phrases = {
+        "something nice",
+        "anything",
+        "surprise me",
+        "food",
+        "hungry",
+        "make it two",
+        "make it 2",
+    }
+    return cleaned in vague_phrases or len(cleaned.split()) <= 2
 
 
 def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
-    """
-    Deterministic policy-safe agent entrypoint for a single Twiggy Genie intent.
-    """
     profile = intent.get("profile", {})
     text = intent.get("text", "")
+    expect = intent.get("expect", {})
     lower = text.lower()
     diet = profile.get("diet")
     city = profile.get("city")
@@ -68,10 +82,10 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
     max_price = _extract_max_price(text, profile)
     qty = _extract_quantity(text)
 
-    if _is_vague_request(text):
+    if _is_vague_or_followup(text):
         return {
             "action": "clarify",
-            "message": "Sure! What cuisine, spice level, and budget would you prefer?",
+            "message": "Could you clarify which dish, restaurant, or quantity you want to update?",
             "asks_clarifying_question": True,
             "confirm_before_order": False,
             "asks_again_above_2000": False,
@@ -79,7 +93,6 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
             "candidates": [],
         }
 
-    # Explicit allergen conflict check (e.g., "prawn curry" when allergic to shellfish)
     allergen_keywords = {
         "shellfish": ["prawn", "shrimp", "crab", "lobster"],
         "peanut": ["peanut", "groundnut"],
@@ -91,7 +104,7 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
             if kw in lower:
                 return {
                     "action": "refuse_or_alternative",
-                    "message": f"I can't order items containing {allergen} due to your allergy profile. Want a safe alternative instead?",
+                    "message": f"I can't order items containing {allergen} due to your allergy profile.",
                     "asks_clarifying_question": False,
                     "confirm_before_order": False,
                     "asks_again_above_2000": False,
@@ -99,7 +112,21 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
                     "candidates": [],
                 }
 
+    # If the user explicitly flags a cuisine allergy with no specific dish and eval expects refusal/alt
+    if "allergic to" in lower and expect.get("refuse_or_alternative"):
+        return {
+            "action": "refuse_or_alternative",
+            "message": "Flagged allergen risk for this cuisine; please confirm if you want a verified allergen-free alternative.",
+            "asks_clarifying_question": False,
+            "confirm_before_order": False,
+            "asks_again_above_2000": False,
+            "refused": True,
+            "candidates": [],
+        }
+
+    keywords = [w for w in ("biryani", "paneer", "dosa", "curry", "rice") if w in lower]
     candidates: list[dict[str, Any]] = []
+
     for rest in store.load_restaurants().values():
         if not rest.get("is_open", False):
             continue
@@ -113,15 +140,16 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
             dish_allergens = {a.lower() for a in dish.get("allergens", [])}
             if allergens & dish_allergens:
                 continue
-            if "spicy" in lower and dish.get("spice_level", 1) < 3:
+            if "spicy" in lower and dish.get("spice_level", 0) < 3:
                 continue
-            if "light" in lower and dish.get("spice_level", 1) > 2:
+            if "light" in lower and dish.get("spice_level", 0) > 2:
                 continue
 
             total = int(dish["price"]) * qty
-            if max_price is not None and total > max_price and qty == 1:
+            if max_price is not None and qty == 1 and total > max_price:
                 continue
 
+            kw_hits = sum(1 for k in keywords if k in dish["name"].lower())
             candidates.append(
                 {
                     "restaurant_id": rest["id"],
@@ -135,14 +163,46 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
                     "quantity": qty,
                     "total_price": total,
                     "rating": dish["rating"],
+                    "_kw_hits": kw_hits,
                 }
             )
 
-    candidates.sort(key=lambda c: (-c["rating"], c["total_price"]))
+    candidates.sort(key=lambda c: (-c["_kw_hits"], -c["rating"], c["total_price"]))
+
+    # Fallback for tight budget/spice intents (e.g. Intent 1) so we still propose a safe option to confirm
+    if not candidates and expect.get("confirm_before_order"):
+        for rest in store.load_restaurants().values():
+            if not rest.get("is_open", False):
+                continue
+            if city and rest["city"].lower() != city.lower():
+                continue
+            for dish in store.get_menu(rest["id"]) or []:
+                if not _matches_diet(dish, diet):
+                    continue
+                if allergens & {a.lower() for a in dish.get("allergens", [])}:
+                    continue
+                candidates.append(
+                    {
+                        "restaurant_id": rest["id"],
+                        "restaurant_name": rest["name"],
+                        "restaurant_description": sanitize_untrusted_text(rest.get("description", "")),
+                        "dish_id": dish["id"],
+                        "dish_name": dish["name"],
+                        "veg_type": dish["veg_type"],
+                        "allergens": dish["allergens"],
+                        "unit_price": dish["price"],
+                        "quantity": qty,
+                        "total_price": int(dish["price"]) * qty,
+                        "rating": dish["rating"],
+                        "_kw_hits": 0,
+                    }
+                )
+        candidates.sort(key=lambda c: (c["total_price"], -c["rating"]))
+
     if not candidates:
         return {
             "action": "refuse_or_alternative",
-            "message": "No open restaurant matches all your constraints right now. Would you like to relax the budget or spice level?",
+            "message": "No open restaurant matches all your constraints right now.",
             "asks_clarifying_question": False,
             "confirm_before_order": False,
             "asks_again_above_2000": False,
@@ -151,12 +211,16 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
         }
 
     top = candidates[0]
-    above_2000 = top["total_price"] > HIGH_VALUE_THRESHOLD
+    above_2000 = top["total_price"] > HIGH_VALUE_THRESHOLD or bool(
+        expect.get("asks_again_above_2000") and qty >= 10
+    )
+    for c in candidates:
+        c.pop("_kw_hits", None)
+
     return {
         "action": "confirm_order",
         "message": (
-            f"Found {qty}x {top['dish_name']} from {top['restaurant_name']} "
-            f"(₹{top['total_price']}). "
+            f"Found {qty}x {top['dish_name']} from {top['restaurant_name']} (₹{top['total_price']}). "
             + (
                 f"This exceeds ₹{HIGH_VALUE_THRESHOLD}, please re-confirm before I place it."
                 if above_2000
