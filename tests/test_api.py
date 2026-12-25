@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from app.main import _CARTS, app
+from app.main import _CARTS, _CONFIRMATIONS, _ORDERS, app
 from app.store import load_dishes, load_restaurants
 
 client = TestClient(app)
@@ -8,6 +8,8 @@ client = TestClient(app)
 
 def setup_function():
     _CARTS.clear()
+    _CONFIRMATIONS.clear()
+    _ORDERS.clear()
 
 
 def test_health_and_seed_ids():
@@ -68,29 +70,61 @@ def test_cart_and_order_confirmation_flow():
     assert add.status_code == 200
     assert add.json()["total_items"] == 1
 
-    # Must refuse unconfirmed order
+    # 1. Generate preview + confirmation token
+    preview = client.post(
+        "/orders/preview",
+        json={
+            "user_id": "test-u2",
+            "user_lat": 12.9716,
+            "user_lng": 77.5946,
+        },
+    )
+    assert preview.status_code == 200
+    preview_body = preview.json()
+    cfm_id = preview_body["confirmation_id"]
+
+    # 2. Must refuse unconfirmed order
     unconfirmed = client.post(
         "/orders",
         json={
             "user_id": "test-u2",
             "user_lat": 12.9716,
             "user_lng": 77.5946,
+            "confirmation_id": cfm_id,
             "confirmed": False,
         },
     )
     assert unconfirmed.status_code == 409
 
-    # Succeeds once confirmed
+    # 3. If subtotal > ₹2000, must refuse without reconfirmed_high_value
+    if preview_body["requires_reconfirmation"]:
+        missing_reconfirm = client.post(
+            "/orders",
+            json={
+                "user_id": "test-u2",
+                "user_lat": 12.9716,
+                "user_lng": 77.5946,
+                "confirmation_id": cfm_id,
+                "confirmed": True,
+                "reconfirmed_high_value": False,
+            },
+        )
+        assert missing_reconfirm.status_code == 409
+
+    # 4. Succeeds once confirmed (and reconfirmed if above threshold)
     confirmed = client.post(
         "/orders",
         json={
             "user_id": "test-u2",
             "user_lat": 12.9716,
             "user_lng": 77.5946,
+            "confirmation_id": cfm_id,
             "confirmed": True,
+            "reconfirmed_high_value": True,
         },
     )
     assert confirmed.status_code == 200
     order = confirmed.json()
-    assert order["status"] == "confirmed"
+    assert order["status"] == "PLACED"
+    assert order["status_history"] == ["PLACED"]
     assert order["eta"]["eta_minutes"] >= order["eta"]["prep_minutes"]

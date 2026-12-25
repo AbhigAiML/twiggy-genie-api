@@ -87,3 +87,47 @@ class OrderResponse(BaseModel):
     subtotal: int
     eta: ETAResponse
     status: Literal["confirmed"]
+OrderStatus = Literal[
+    "PLACED",
+    "ACCEPTED",
+    "PREPARING",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+]
+
+
+class PreviewOrderRequest(BaseModel):
+    user_id: str = Field(default="default", min_length=1)
+    user_lat: float
+    user_lng: float
+
+
+class PreviewOrderResponse(BaseModel):
+    confirmation_id: str
+    expires_in_seconds: int
+    user_id: str
+    restaurant_id: str
+    items: list[CartItem]
+    subtotal: int
+    eta: ETAResponse
+    requires_reconfirmation: bool
+
+
+class PlaceOrderRequest(BaseModel):
+    user_id: str = Field(default="default", min_length=1)
+    user_lat: float
+    user_lng: float
+    confirmation_id: str
+    confirmed: bool = False
+    reconfirmed_high_value: bool = False
+
+
+class OrderResponse(BaseModel):
+    order_id: str
+    user_id: str
+    restaurant_id: str
+    items: list[CartItem]
+    subtotal: int
+    eta: ETAResponse
+    status: OrderStatus
+    status_history: list[OrderStatus]
