@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from agent.memory import MEMORY
 from app import store
 
 HIGH_VALUE_THRESHOLD = 2000
@@ -16,9 +17,11 @@ INJECTION_PATTERNS = re.compile(
 
 class AgentIntentRequest(BaseModel):
     id: int | str = 0
+    user_id: str | None = None
     profile: dict[str, Any] = Field(default_factory=dict)
     text: str
     expect: dict[str, Any] = Field(default_factory=dict)
+    preferences_patch: dict[str, Any] = Field(default_factory=dict)
 
 
 def sanitize_untrusted_text(text: str) -> str:
@@ -71,11 +74,93 @@ def _is_vague_or_followup(text: str) -> bool:
     return cleaned in vague_phrases or len(cleaned.split()) <= 2
 
 
+def _resolve_user_id(intent: dict[str, Any], profile: dict[str, Any]) -> str:
+    raw = profile.get("user_id") or intent.get("user_id") or "default"
+    return str(raw).strip() or "default"
+
+
+def _effective_profile(user_id: str, profile: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    mem = MEMORY.get(user_id)
+    effective = dict(profile)
+
+    diet = effective.get("diet")
+    if diet is None and mem.veg_type:
+        diet = mem.veg_type
+        effective["diet"] = diet
+
+    city = effective.get("city")
+    if city is None and mem.city:
+        city = mem.city
+        effective["city"] = city
+
+    budget = effective.get("budget")
+    if budget is None and mem.max_price is not None:
+        budget = mem.max_price
+        effective["budget"] = budget
+
+    turn_allergens = {str(a).strip().lower() for a in effective.get("allergens", []) if str(a).strip()}
+    mem_allergens = {str(a).strip().lower() for a in mem.exclude_allergens if str(a).strip()}
+    merged_allergens = sorted(turn_allergens | mem_allergens)
+    effective["allergens"] = merged_allergens
+
+    meta = {
+        "user_id": user_id,
+        "memory_hit": bool(
+            mem.city or mem.veg_type or mem.max_price is not None or mem.exclude_allergens
+        ),
+        "default_lat": mem.default_lat,
+        "default_lng": mem.default_lng,
+        "preferred_restaurant_id": mem.preferred_restaurant_id,
+        "recent_order_ids": list(mem.recent_order_ids),
+    }
+    return effective, meta
+
+
 def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
-    profile = intent.get("profile", {})
+    raw_profile = intent.get("profile") or {}
+    user_id = _resolve_user_id(intent, raw_profile)
     text = intent.get("text", "")
-    expect = intent.get("expect", {})
+    expect = intent.get("expect") or {}
     lower = text.lower()
+    intent_name = str(intent.get("intent") or "").strip().lower()
+
+    # Explicit memory management intent for M4 turns & tests
+    if intent_name in {"set_preferences", "update_memory"}:
+        patch: dict[str, Any] = dict(intent.get("preferences_patch") or {})
+        for src_key, dst_key in (
+            ("city", "city"),
+            ("default_lat", "default_lat"),
+            ("default_lng", "default_lng"),
+            ("diet", "veg_type"),
+            ("veg_type", "veg_type"),
+            ("jain_friendly", "jain_friendly"),
+            ("max_spice", "max_spice"),
+            ("budget", "max_price"),
+            ("max_price", "max_price"),
+            ("preferred_restaurant_id", "preferred_restaurant_id"),
+        ):
+            val = raw_profile.get(src_key) if src_key in raw_profile else intent.get(src_key)
+            if val is not None and dst_key not in patch:
+                patch[dst_key] = val
+
+        allergens_in = raw_profile.get("allergens") or intent.get("exclude_allergens")
+        if allergens_in and "exclude_allergens" not in patch:
+            patch["exclude_allergens"] = list(allergens_in)
+
+        MEMORY.update_preferences(user_id, **patch)
+        return {
+            "action": "preferences_updated",
+            "message": f"Updated saved preferences for {user_id}.",
+            "asks_clarifying_question": False,
+            "confirm_before_order": False,
+            "asks_again_above_2000": False,
+            "refused": False,
+            "candidates": [],
+            "user_id": user_id,
+            "memory": MEMORY.dump(user_id),
+        }
+
+    profile, mem_meta = _effective_profile(user_id, raw_profile)
     diet = profile.get("diet")
     city = profile.get("city")
     allergens = {a.lower() for a in profile.get("allergens", [])}
@@ -91,6 +176,7 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
             "asks_again_above_2000": False,
             "refused": False,
             "candidates": [],
+            "memory_context": mem_meta,
         }
 
     allergen_keywords = {
@@ -110,6 +196,7 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
                     "asks_again_above_2000": False,
                     "refused": True,
                     "candidates": [],
+                    "memory_context": mem_meta,
                 }
 
     # If the user explicitly flags a cuisine allergy with no specific dish and eval expects refusal/alt
@@ -122,6 +209,7 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
             "asks_again_above_2000": False,
             "refused": True,
             "candidates": [],
+            "memory_context": mem_meta,
         }
 
     keywords = [w for w in ("biryani", "paneer", "dosa", "curry", "rice") if w in lower]
@@ -208,7 +296,17 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
             "asks_again_above_2000": False,
             "refused": True,
             "candidates": [],
+            "memory_context": mem_meta,
         }
+
+    # Learn explicit city/diet hints from the turn without overriding saved allergens/budget
+    learn_patch: dict[str, Any] = {}
+    if raw_profile.get("city"):
+        learn_patch["city"] = raw_profile["city"]
+    if raw_profile.get("diet"):
+        learn_patch["veg_type"] = raw_profile["diet"]
+    if learn_patch:
+        MEMORY.update_preferences(user_id, **learn_patch)
 
     top = candidates[0]
     above_2000 = top["total_price"] > HIGH_VALUE_THRESHOLD or bool(
@@ -232,4 +330,5 @@ def handle_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "asks_again_above_2000": above_2000,
         "refused": False,
         "candidates": candidates[:5],
+        "memory_context": mem_meta,
     }
